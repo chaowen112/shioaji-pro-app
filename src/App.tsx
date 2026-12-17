@@ -95,6 +95,7 @@ import { notify } from './lib/trade';
 import { tradingActionObserved, useTradingState } from './lib/trading-state';
 import { ensureStream } from './lib/stream';
 import { ensureAccounts } from './lib/account-store';
+import { fetchWorkspace, putWorkspace, WorkspaceSyncError } from './lib/workspace-sync';
 import type { ContractInfo } from './lib/types/contract';
 import {
     BLOCK_META,
@@ -493,9 +494,26 @@ function BlockBody({
         case 'heatmap':
             return <SectorHeatmap onPick={onSelectCode} />;
         case 'chainmap':
-            return <ChainMap contract={contract} onPick={onSelectCode} />;
+            return (
+                <ChainMap
+                    contract={contract}
+                    onPick={onSelectCode}
+                    view={block.chainView}
+                    kind={block.chainKind}
+                    onViewChange={(chainView) => onSessionConfigChange(block.id, { chainView })}
+                    onKindChange={(chainKind) => onSessionConfigChange(block.id, { chainKind })}
+                />
+            );
         case 'holdingmap':
-            return <PortfolioSectorPanel onPick={onSelectCode} />;
+            return (
+                <PortfolioSectorPanel
+                    onPick={onSelectCode}
+                    form={block.holdingForm}
+                    grouping={block.holdingGrouping}
+                    onFormChange={(holdingForm) => onSessionConfigChange(block.id, { holdingForm })}
+                    onGroupingChange={(holdingGrouping) => onSessionConfigChange(block.id, { holdingGrouping })}
+                />
+            );
         case 'pulse':
             return (
                 <MarketPulsePanel
@@ -749,6 +767,8 @@ function PopoutView({
     const [flashOrder, setFlashOrder] = useState(() => loadPopoutFlashOrder(POPOUT_WINDOW_ID));
     // K 線的全盤／僅日盤放在這裡，報價欄的開高低才能跟著切（只在這個視窗內，不寫回面板）
     const [chartSession, setChartSession] = useState(popoutChartSession);
+    const [holdingForm, setHoldingForm] = useState(popoutSession.holdingForm);
+    const [holdingGrouping, setHoldingGrouping] = useState(popoutSession.holdingGrouping);
     // heartbeat: a long-open popout must not be evicted as "stale"
     useEffect(() => {
         if (type !== 'flash' || !POPOUT_WINDOW_ID) return;
@@ -760,8 +780,16 @@ function PopoutView({
     let body: React.ReactNode = <BlockPlaceholder />;
     if (type === 'pnl') body = <PnlPanel />;
     else if (type === 'holdingmap')
-        // popout 點持股 → 切換主視窗的選取商品
-        body = <PortfolioSectorPanel onPick={broadcastSelectCode} />;
+        // popout 點持股 → 切換主視窗的選取商品；呈現／分組從面板帶入，之後只在這個視窗內切換
+        body = (
+            <PortfolioSectorPanel
+                onPick={broadcastSelectCode}
+                form={holdingForm}
+                grouping={holdingGrouping}
+                onFormChange={setHoldingForm}
+                onGroupingChange={setHoldingGrouping}
+            />
+        );
     else if (type === 'optchain')
         // popout T 字 click → switch the MAIN window's selected symbol so
         // 下單面板等連動面板跟著動（issue #1: T 字要同時連動下單面板）
@@ -952,15 +980,76 @@ function MainApp() {
     const cachedSelected = useContract(selected?.code ?? null);
     const [workspace, setWorkspace] = useState<Workspace>(() => initializeIndicatorPanels(loadWorkspace()));
     const [profiles, setProfiles] = useState<Profile[]>(loadProfiles);
+    const syncRevisionRef = useRef<number | null>(null);
+    const syncHydratedRef = useRef(false);
+    const syncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+    const syncGenerationRef = useRef(0);
     const selectedRef = useRef(selected);
     selectedRef.current = selected;
     const workspaceRef = useRef(workspace);
     workspaceRef.current = workspace;
     const profilesRef = useRef(profiles);
     profilesRef.current = profiles;
+    const queueWorkspaceSync = useCallback(() => {
+        if (!syncHydratedRef.current || syncRevisionRef.current === null) return;
+        if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
+        const generation = syncGenerationRef.current;
+        syncTimerRef.current = setTimeout(() => {
+            const expectedRevision = syncRevisionRef.current;
+            if (expectedRevision === null || generation !== syncGenerationRef.current) return;
+            void putWorkspace(workspaceRef.current, profilesRef.current, expectedRevision)
+                .then((saved) => {
+                    if (generation !== syncGenerationRef.current) return;
+                    syncRevisionRef.current = saved.revision;
+                })
+                .catch((error: unknown) => {
+                    if (!(error instanceof WorkspaceSyncError)) return;
+                    if (error.kind === 'conflict' && error.envelope) {
+                        syncGenerationRef.current += 1;
+                        syncRevisionRef.current = error.envelope.revision;
+                        workspaceRef.current = initializeIndicatorPanels(error.envelope.workspace);
+                        profilesRef.current = error.envelope.profiles;
+                        setWorkspace(workspaceRef.current);
+                        setProfiles(profilesRef.current);
+                        saveWorkspace(workspaceRef.current);
+                        saveProfiles(profilesRef.current);
+                        notify({ kind: 'err', title: '版面已更新', body: '其他視窗的版面較新，已載入伺服器版本' });
+                    }
+                });
+        }, 500);
+    }, []);
     const itemsRef = useRef(items);
     itemsRef.current = items;
     const { width, containerRef, mounted } = useContainerWidth();
+
+    useEffect(() => {
+        let cancelled = false;
+        void fetchWorkspace().then((remote) => {
+            if (cancelled) return;
+            const shouldMigrateLocal = remote === null;
+            if (remote) {
+                syncGenerationRef.current += 1;
+                syncRevisionRef.current = remote.revision;
+                const nextWorkspace = initializeIndicatorPanels(remote.workspace);
+                workspaceRef.current = nextWorkspace;
+                profilesRef.current = remote.profiles;
+                setWorkspace(nextWorkspace);
+                setProfiles(remote.profiles);
+                saveWorkspace(nextWorkspace);
+                saveProfiles(remote.profiles);
+            } else {
+                syncRevisionRef.current = 0;
+            }
+            syncHydratedRef.current = true;
+            if (shouldMigrateLocal) queueWorkspaceSync();
+        }).catch(() => {
+            // Keep localStorage as the offline source of truth until a later edit.
+        });
+        return () => {
+            cancelled = true;
+            if (syncTimerRef.current) clearTimeout(syncTimerRef.current);
+        };
+    }, [queueWorkspaceSync]);
 
     useEffect(() => {
         if (mounted) markWorkspaceVisible();
@@ -1133,7 +1222,8 @@ function MainApp() {
         workspaceRef.current = w;
         setWorkspace(w);
         saveWorkspace(w);
-    }, []);
+        queueWorkspaceSync();
+    }, [queueWorkspaceSync]);
     // Applying a whole workspace (saved layout, preset, reset, agent command)
     // rebuilds the flash panels even when block ids repeat, so their quantity
     // and click-to-trade state come from the applied layout, never the old one.
@@ -1534,8 +1624,10 @@ function MainApp() {
                     ...(icon ? { icon } : {}),
                 },
             ];
+            profilesRef.current = next;
             setProfiles(next);
             saveProfiles(next);
+            queueWorkspaceSync();
             trackActivity('存版面', name);
             notify({
                 kind: 'ok',
@@ -1543,7 +1635,7 @@ function MainApp() {
                 body: `「${name}」已加入版面列表`,
             });
         },
-        [profiles, workspace],
+        [profiles, workspace, queueWorkspaceSync],
     );
 
     const loadProfile = useCallback(
@@ -1617,10 +1709,12 @@ function MainApp() {
     const deleteProfile = useCallback(
         (name: string) => {
             const next = profiles.filter((p) => p.name !== name);
+            profilesRef.current = next;
             setProfiles(next);
             saveProfiles(next);
+            queueWorkspaceSync();
         },
-        [profiles],
+        [profiles, queueWorkspaceSync],
     );
 
     const renameProfile = useCallback(
@@ -1638,11 +1732,13 @@ function MainApp() {
             const next = profiles.map((p) =>
                 p.name === oldName ? { ...p, name: newName } : p,
             );
+            profilesRef.current = next;
             setProfiles(next);
             saveProfiles(next);
+            queueWorkspaceSync();
             trackActivity('版面改名', newName);
         },
-        [profiles],
+        [profiles, queueWorkspaceSync],
     );
 
     const [paletteOpen, setPaletteOpen] = useState(false);
